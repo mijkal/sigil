@@ -30,8 +30,18 @@ type HostConn struct {
 	// discovery, capture-pane and pipe reads for the whole host while the existing
 	// channels kept working, so panes went stale rather than visibly disconnecting.
 	// Growing sideways lifts the ceiling without touching remote sshd config.
-	overflow []*ssh.Client
+	overflow []sshConn
 	mu       sync.Mutex
+}
+
+// sshConn is the part of *ssh.Client the overflow bookkeeping actually uses.
+// It exists so the prune logic below can be exercised against a fake — the bug
+// it guards has now cost two multi-day outages and must not regress on the
+// strength of "it obviously works".
+type sshConn interface {
+	NewSession() (*ssh.Session, error)
+	SendRequest(name string, wantReply bool, payload []byte) (bool, []byte, error)
+	Close() error
 }
 
 // Pool manages SSH connections to all configured hosts
@@ -170,12 +180,18 @@ func (p *Pool) Connect(ctx context.Context, hostName string) error {
 	}
 
 	p.mu.Lock()
+	superseded := p.conns[hostName]
 	p.conns[hostName] = &HostConn{
 		Client:    client,
 		Host:      *hc,
 		Connected: true,
 	}
 	p.mu.Unlock()
+
+	// Close what this replaces, off the hot path — see closeHostConn.
+	if superseded != nil {
+		go func() { _ = closeHostConn(superseded) }()
+	}
 
 	_ = p.db.UpdateHostStatus(hostName, "connected", "")
 
@@ -212,16 +228,9 @@ func (p *Pool) Disconnect(hostName string) error {
 		return fmt.Errorf("host %q not connected", hostName)
 	}
 
-	hc.mu.Lock()
-	defer hc.mu.Unlock()
-	hc.Connected = false
 	// Overflow connections must go too, or a reconnect leaves the old ones holding
 	// channels on the host with nothing referencing them.
-	for _, c := range hc.overflow {
-		_ = c.Close()
-	}
-	hc.overflow = nil
-	err := hc.Client.Close()
+	err := closeHostConn(hc)
 	_ = p.db.UpdateHostStatus(hostName, "disconnected", "")
 	return err
 }
@@ -255,24 +264,35 @@ func (p *Pool) NewSession(hostName string) (*ssh.Session, error) {
 		return nil, fmt.Errorf("host %q not connected", hostName)
 	}
 
-	if sess, err := hc.Client.NewSession(); err == nil {
+	sess, primaryErr := hc.Client.NewSession()
+	if primaryErr == nil {
 		return sess, nil
-	} else if !isChannelExhausted(err) {
-		return nil, err // a real transport failure — let the caller see it
+	}
+	if !isChannelExhausted(primaryErr) {
+		return nil, primaryErr // a real transport failure — let the caller see it
+	}
+
+	// "Channel refused" and "connection dead" are not the same thing, and a dying
+	// transport can surface as the former. Ask before believing it: a primary that
+	// cannot answer a keepalive is a corpse, and reporting it as a MaxSessions
+	// problem sends the next person hunting a capacity bug that does not exist.
+	if !connAlive(hc.Client) {
+		p.markDisconnected(hostName, fmt.Errorf("primary connection failed a keepalive: %w", primaryErr))
+		return nil, fmt.Errorf("host %q: primary ssh connection is dead: %w", hostName, primaryErr)
 	}
 
 	// Primary is full. Try the overflow clients we already hold, then dial another.
 	hc.mu.Lock()
 	defer hc.mu.Unlock()
-	for _, c := range hc.overflow {
-		if sess, err := c.NewSession(); err == nil {
-			return sess, nil
-		}
+
+	sess, lastErr := hc.takeOverflowSession(p.log, hostName)
+	if sess != nil {
+		return sess, nil
 	}
 	if len(hc.overflow) >= maxOverflowConns {
 		return nil, fmt.Errorf(
-			"host %q: all %d connections at MaxSessions — too many concurrent channels",
-			hostName, len(hc.overflow)+1)
+			"host %q: all %d connections at MaxSessions — too many concurrent channels (last: %v)",
+			hostName, len(hc.overflow)+1, lastErr)
 	}
 	client, err := p.dial(hc.Host)
 	if err != nil {
@@ -283,6 +303,96 @@ func (p *Pool) NewSession(hostName string) (*ssh.Session, error) {
 	p.log.Info().Str("host", hostName).Int("conns", len(hc.overflow)+1).
 		Msg("ssh channels exhausted — opened an overflow connection")
 	return client.NewSession()
+}
+
+// takeOverflowSession returns a session from the first overflow connection that
+// can still open one, PRUNING any connection that is dead rather than merely
+// full. It returns the last error it saw, for the caller's diagnostics.
+//
+// The pruning is the whole point. `overflow` used to be append-only: nothing
+// ever health-checked a slot or removed one. A client that died quietly — a
+// Tailscale re-route, a Wi-Fi roam, a lid closing; exactly jupiter/Voyager's
+// profile — stayed in the slice forever, failing every future call, and once all
+// maxOverflowConns slots were like that the host was wedged for good. sigild
+// then logged "all 5 connections at MaxSessions" every 5s while ssh, sshd and
+// tmux on the target were entirely healthy. It happened to jupiter twice and ran
+// silently for four days each time (2026-08-31, 2026-09-08..12). Both ended with
+// a hand-run /disconnect + /connect, which worked only because Disconnect is the
+// one path that wipes the slice.
+//
+// "Dead rather than merely full" is the distinction that has to be got right. A
+// connection sitting at sshd's MaxSessions is a BUSY connection carrying live
+// channels — pipe-pane sinks, attached viewers — and closing it would break all
+// of them to fix nothing. So a channel refusal only costs a slot its place when
+// the connection also fails a keepalive.
+//
+// Caller must hold hc.mu.
+func (hc *HostConn) takeOverflowSession(log zerolog.Logger, hostName string) (*ssh.Session, error) {
+	kept := make([]sshConn, 0, len(hc.overflow))
+	var (
+		sess    *ssh.Session
+		lastErr error
+	)
+	for _, c := range hc.overflow {
+		if sess != nil {
+			// Already served. Don't probe the rest — a keepalive per connection
+			// per call would put this on the discovery hot path.
+			kept = append(kept, c)
+			continue
+		}
+		s, err := c.NewSession()
+		switch {
+		case err == nil:
+			sess = s
+			kept = append(kept, c)
+		case isChannelExhausted(err) && connAlive(c):
+			lastErr = err
+			kept = append(kept, c)
+		default:
+			lastErr = err
+			log.Warn().Err(err).Str("host", hostName).
+				Int("remaining", len(hc.overflow)-1).
+				Msg("dropping a dead overflow ssh connection")
+			_ = c.Close()
+		}
+	}
+	hc.overflow = kept
+	return sess, lastErr
+}
+
+// connAlive reports whether a connection still answers at all. Used to tell a
+// busy connection apart from a dead one before deciding to drop it.
+func connAlive(c sshConn) bool {
+	if c == nil {
+		return false
+	}
+	_, _, err := c.SendRequest("keepalive@openssh.com", true, nil)
+	return err == nil
+}
+
+// closeHostConn retires a HostConn and everything it holds.
+//
+// Connect used to simply overwrite p.conns[host] and walk away from the old
+// entry: its primary and up to maxOverflowConns overflow clients stayed open,
+// holding channels on the target that nothing would ever reference or close
+// again. On a host that reconnects often that is a slow bleed of the target's
+// MaxSessions budget — the same budget whose exhaustion this file exists to
+// survive.
+func closeHostConn(hc *HostConn) error {
+	if hc == nil {
+		return nil
+	}
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	hc.Connected = false
+	for _, c := range hc.overflow {
+		_ = c.Close()
+	}
+	hc.overflow = nil
+	if hc.Client == nil {
+		return nil
+	}
+	return hc.Client.Close()
 }
 
 // maxOverflowConns bounds sideways growth so a channel LEAK shows up as an error

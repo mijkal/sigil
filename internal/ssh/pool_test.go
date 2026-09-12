@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/rs/zerolog"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -114,4 +115,148 @@ func TestMarkDisconnectedIsSafeForAnUnknownHost(t *testing.T) {
 	// loop down for every other host too.
 	p := &Pool{conns: map[string]*HostConn{}}
 	p.markDisconnected("never-dialled", errors.New("x"))
+}
+
+// ── overflow pruning ──────────────────────────────────────────────────────
+//
+// jupiter wedged twice on this, silently, for four days each time (2026-08-31
+// and 2026-09-08..12): every session on the host returned an empty capture and
+// sigild logged "all 5 connections at MaxSessions" on a 5s loop, while ssh,
+// sshd and tmux on the target were all healthy. The cause was that `overflow`
+// was append-only — a connection that died quietly stayed in the slice forever,
+// failing every call, and once all the slots were corpses nothing short of a
+// manual /disconnect could clear them. These tests pin both halves of the fix:
+// a dead slot is dropped, and a merely-busy one is NOT.
+
+type fakeConn struct {
+	sessErr   error // what NewSession returns (nil => hands back a session)
+	aliveErr  error // what SendRequest returns
+	closed    bool
+	sessCalls int
+}
+
+func (f *fakeConn) NewSession() (*ssh.Session, error) {
+	f.sessCalls++
+	if f.sessErr != nil {
+		return nil, f.sessErr
+	}
+	return &ssh.Session{}, nil
+}
+
+func (f *fakeConn) SendRequest(string, bool, []byte) (bool, []byte, error) {
+	return true, nil, f.aliveErr
+}
+
+func (f *fakeConn) Close() error { f.closed = true; return nil }
+
+var (
+	errRefused = errors.New("ssh: rejected: connect failed (open failed)")
+	errDead    = errors.New("use of closed network connection")
+)
+
+func TestTakeOverflowSessionDropsDeadConnections(t *testing.T) {
+	// The wedge itself: every slot dead. Without pruning the slice stays full
+	// at maxOverflowConns and NewSession can never dial a replacement, so the
+	// host never recovers on its own.
+	dead := []*fakeConn{
+		{sessErr: errDead},
+		{sessErr: errDead},
+		// The nastiest variant: sshd-style refusal from a connection that is
+		// actually gone. Judged on the channel error alone this reads as "busy"
+		// and the corpse keeps its slot.
+		{sessErr: errRefused, aliveErr: errDead},
+	}
+	hc := &HostConn{}
+	for _, c := range dead {
+		hc.overflow = append(hc.overflow, c)
+	}
+
+	sess, err := hc.takeOverflowSession(zerolog.Nop(), "h")
+	if sess != nil {
+		t.Fatal("no connection could serve a session; expected nil")
+	}
+	if err == nil {
+		t.Fatal("expected the last error to be reported for diagnostics")
+	}
+	if len(hc.overflow) != 0 {
+		t.Fatalf("dead connections must be pruned, %d left", len(hc.overflow))
+	}
+	for i, c := range dead {
+		if !c.closed {
+			t.Errorf("pruned connection %d was not closed — that leaks the socket", i)
+		}
+	}
+}
+
+func TestTakeOverflowSessionKeepsBusyConnections(t *testing.T) {
+	// A connection at MaxSessions is carrying live channels — pipe-pane sinks,
+	// attached viewers. Dropping it would break all of them to fix nothing.
+	busy := &fakeConn{sessErr: errRefused} // refuses channels, answers keepalive
+	hc := &HostConn{overflow: []sshConn{busy}}
+
+	if sess, _ := hc.takeOverflowSession(zerolog.Nop(), "h"); sess != nil {
+		t.Fatal("a full connection cannot yield a session")
+	}
+	if len(hc.overflow) != 1 {
+		t.Fatal("a busy-but-alive connection must keep its slot")
+	}
+	if busy.closed {
+		t.Fatal("a busy connection must never be closed — that tears down live channels")
+	}
+}
+
+func TestTakeOverflowSessionServesAndStopsProbing(t *testing.T) {
+	// Serving must be cheap: this runs on the discovery path, so once a slot
+	// hands back a session the rest are left alone rather than keepalive-probed.
+	full := &fakeConn{sessErr: errRefused}
+	good := &fakeConn{}
+	spare := &fakeConn{}
+	hc := &HostConn{overflow: []sshConn{full, good, spare}}
+
+	sess, _ := hc.takeOverflowSession(zerolog.Nop(), "h")
+	if sess == nil {
+		t.Fatal("expected the healthy connection to serve the session")
+	}
+	if len(hc.overflow) != 3 {
+		t.Fatalf("no connection was dead; all 3 should remain, got %d", len(hc.overflow))
+	}
+	if spare.sessCalls != 0 {
+		t.Error("connections past the one that served should not be touched")
+	}
+}
+
+func TestConnAlive(t *testing.T) {
+	if connAlive(nil) {
+		t.Error("a nil connection is not alive")
+	}
+	if !connAlive(&fakeConn{}) {
+		t.Error("a connection that answers a keepalive is alive")
+	}
+	if connAlive(&fakeConn{aliveErr: errDead}) {
+		t.Error("a connection that cannot answer a keepalive is not alive")
+	}
+}
+
+func TestCloseHostConnRetiresEverything(t *testing.T) {
+	// Connect used to overwrite the map entry and abandon the old HostConn, so
+	// its clients stayed open holding channels on the target forever — a slow
+	// bleed of the very MaxSessions budget this file exists to survive.
+	a, b := &fakeConn{}, &fakeConn{}
+	hc := &HostConn{Connected: true, overflow: []sshConn{a, b}}
+
+	if err := closeHostConn(hc); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if hc.Connected {
+		t.Error("a retired conn must not still read as connected")
+	}
+	if len(hc.overflow) != 0 {
+		t.Error("overflow must be emptied, not just closed")
+	}
+	if !a.closed || !b.closed {
+		t.Error("every overflow connection must be closed")
+	}
+	if err := closeHostConn(nil); err != nil {
+		t.Errorf("closing a nil conn must be a no-op, got %v", err)
+	}
 }
