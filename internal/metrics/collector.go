@@ -56,16 +56,24 @@ type Collector struct {
 
 	mu    sync.RWMutex
 	state map[string]*hostState
+
+	// inflight marks hosts with a probe still running. A tick that finds its
+	// host busy is skipped: on a slow or overloaded host a probe can outlast
+	// the 5s interval, and without this guard the probes stack up without
+	// bound (seen 2026-09-28: 150+ concurrent netstat probes, load avg 390).
+	inflightMu sync.Mutex
+	inflight   map[string]bool
 }
 
 // New creates a Collector. push may be nil (e.g. in tests); when set it is
 // invoked once per host per tick with the freshly-computed metrics.
 func New(pool *sshpool.Pool, push func(sigil.HostMetrics)) *Collector {
 	return &Collector{
-		pool:  pool,
-		log:   zerolog.Nop(),
-		push:  push,
-		state: make(map[string]*hostState),
+		pool:     pool,
+		log:      zerolog.Nop(),
+		push:     push,
+		state:    make(map[string]*hostState),
+		inflight: make(map[string]bool),
 	}
 }
 
@@ -142,7 +150,31 @@ func (c *Collector) snapshotLocked(host string, st *hostState) sigil.HostMetrics
 	}
 }
 
+// tryBegin claims host for one probe; it returns false while a previous probe
+// of the same host is still running.
+func (c *Collector) tryBegin(host string) bool {
+	c.inflightMu.Lock()
+	defer c.inflightMu.Unlock()
+	if c.inflight[host] {
+		return false
+	}
+	c.inflight[host] = true
+	return true
+}
+
+func (c *Collector) end(host string) {
+	c.inflightMu.Lock()
+	delete(c.inflight, host)
+	c.inflightMu.Unlock()
+}
+
 func (c *Collector) collectHost(host string) {
+	if !c.tryBegin(host) {
+		c.log.Debug().Str("host", host).Msg("previous metrics probe still running — skipping tick")
+		return
+	}
+	defer c.end(host)
+
 	c.mu.Lock()
 	st := c.state[host]
 	if st == nil {
@@ -208,7 +240,7 @@ func (c *Collector) runProbe(host, script string) (string, error) {
 		return "", err
 	}
 	defer sess.Close()
-	sess.Stdin = strings.NewReader(script)
+	sess.Stdin = strings.NewReader(probeWatchdog + script)
 	out, err := sshpool.OutputWithTimeout(sess, "sh -s", sshpool.DefaultExecTimeout)
 	if err != nil {
 		return "", err

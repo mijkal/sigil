@@ -1,5 +1,7 @@
 package metrics
 
+import "fmt"
+
 // These probe scripts are delivered over SSH via stdin (`sh -s`) and were
 // validated live against Linux (a Linux host, a Docker host) and macOS (a macOS host) hosts.
 // All byte values are normalised to absolute bytes so the client never has to
@@ -11,6 +13,22 @@ package metrics
 // products in scientific notation ("1.46e+10") — both silently corrupt memory
 // and disk byte counts. `%.0f` goes through a double (exact to 2^53) and prints
 // the full integer, so it is correct on mawk, gawk, and BSD awk alike.
+
+// probeWatchdog is prepended to every probe. Closing the SSH channel on a Go-side
+// timeout does NOT stop the remote shell or its children, so a probe that hangs
+// on the target (netstat on an overloaded Mac) would otherwise run forever. sshd
+// starts the command in its own session, so `kill -KILL 0` takes out the probe
+// shell and everything it spawned. It fires before sshpool.DefaultExecTimeout
+// (20s), polls its parent once a second so it exits promptly after a normal
+// finish, and has its stdio detached so it cannot hold the channel open.
+// Portable POSIX sh: macOS has no timeout(1).
+var probeWatchdog = watchdog(15)
+
+func watchdog(secs int) string {
+	return fmt.Sprintf(`_sigil_pp=$$
+( i=0; while [ $i -lt %d ]; do sleep 1; kill -0 $_sigil_pp 2>/dev/null || exit 0; i=$((i+1)); done; kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
+`, secs)
+}
 
 // staticProbe branches on `uname` so a single round-trip returns static host
 // info for both Linux and macOS.
