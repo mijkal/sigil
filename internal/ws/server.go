@@ -174,8 +174,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	// Start write loop
-	go s.writeLoop(ctx, client)
+	// Start write loop. A failed write cancels ctx, which unblocks the read
+	// loop below; otherwise a peer that vanished without a close frame stays
+	// registered as a zombie, still counted as a viewer, every broadcast to it
+	// logging "client send buffer full".
+	go s.writeLoop(ctx, cancel, client)
 
 	// Read loop (blocks)
 	s.readLoop(ctx, client)
@@ -216,7 +219,8 @@ func (s *Server) readLoop(ctx context.Context, client *Client) {
 	}
 }
 
-func (s *Server) writeLoop(ctx context.Context, client *Client) {
+func (s *Server) writeLoop(ctx context.Context, cancel context.CancelFunc, client *Client) {
+	defer cancel()
 	for {
 		select {
 		case <-ctx.Done():
