@@ -360,14 +360,34 @@ func (hc *HostConn) takeOverflowSession(log zerolog.Logger, hostName string) (*s
 	return sess, lastErr
 }
 
+// connAliveTimeout bounds how long connAlive waits for a keepalive reply.
+// A var so tests can shorten it.
+var connAliveTimeout = 10 * time.Second
+
 // connAlive reports whether a connection still answers at all. Used to tell a
 // busy connection apart from a dead one before deciding to drop it.
+//
+// It must not block forever. SendRequest on a half-dead transport (peer gone,
+// TCP not yet reset) never returns, and connAlive runs on the NewSession path:
+// 2026-10-23 72 callers sat in it while 250 more queued behind them on hc.mu,
+// and the whole hub API froze. No reply within connAliveTimeout means dead.
 func connAlive(c sshConn) bool {
 	if c == nil {
 		return false
 	}
-	_, _, err := c.SendRequest("keepalive@openssh.com", true, nil)
-	return err == nil
+	done := make(chan error, 1) // buffered: the sender never leaks on timeout
+	go func() {
+		_, _, err := c.SendRequest("keepalive@openssh.com", true, nil)
+		done <- err
+	}()
+	t := time.NewTimer(connAliveTimeout)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-t.C:
+		return false
+	}
 }
 
 // closeHostConn retires a HostConn and everything it holds.

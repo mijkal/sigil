@@ -319,6 +319,12 @@ type Manager struct {
 	pipedSessions map[string]bool
 	pipedMu       sync.Mutex
 
+	// trimInFlight holds the hosts whose pipe-log trim is still running, so a
+	// slow or hung host gets at most one trim at a time instead of a new one
+	// every tick. Guarded by trimMu.
+	trimInFlight map[string]bool
+	trimMu       sync.Mutex
+
 	// replay holds the per-session in-memory output ring used for
 	// replay-then-live on (re)attach. See internal/replay.
 	replay *replay.Store
@@ -1028,6 +1034,11 @@ func (m *Manager) DiscoverHost(ctx context.Context, hostName string) error {
 				m.log.Error().Err(err).Str("session", s.ID).Msg("prune orphaned session failed")
 			}
 			m.replay.Drop(s.ID)
+			// The session is gone for good, so its pipe bookkeeping goes too.
+			// Without this every session that exits on its own (every
+			// ephemeral hostsh-*) stays in pipedSessions for the life of the
+			// process, and anything that walks the set grows without bound.
+			m.forgetPiped(hostName, s.Name)
 			delete(m.missCounts, s.ID)
 		}
 		m.missMu.Unlock()
@@ -2316,54 +2327,114 @@ func (m *Manager) StopPipeCapture(hostName, sessionName string) {
 // sigil.db via the scrollback engine when a client is attached.
 const pipeLogMaxBytes = 50 * 1024 * 1024 // 50 MiB
 
-// TrimPipeLogs ensures every active pipe-pane log on every remote host stays
+// TrimPipeLogs keeps every pipe-pane log on every host with captured sessions
 // under pipeLogMaxBytes. Truncation preserves the file inode (the pipe-pane
 // `cat >> log` writer holds it open in O_APPEND), keeps the tail (most recent
 // scrollback), and is best-effort: any error is logged at debug only.
+//
+// It is ONE exec per host, never one per session. 2026-10-06: the per-session
+// form fired an SSH exec for every pipedSessions entry each minute, the set
+// had leaked thousands of dead hostsh-* names over an 8-day uptime, and the
+// resulting ~70 execs/s pinned a target host and starved the pool for every
+// real session operation.
 func (m *Manager) TrimPipeLogs() {
 	m.pipedMu.Lock()
-	type pair struct{ host, session string }
-	pairs := make([]pair, 0, len(m.pipedSessions))
+	ids := make([]string, 0, len(m.pipedSessions))
 	for id := range m.pipedSessions {
-		idx := strings.IndexByte(id, ':')
-		if idx <= 0 {
-			continue
-		}
-		pairs = append(pairs, pair{id[:idx], id[idx+1:]})
+		ids = append(ids, id)
 	}
 	m.pipedMu.Unlock()
 
-	for _, p := range pairs {
-		go m.trimOnePipeLog(p.host, p.session)
+	for _, host := range pipedHosts(ids) {
+		if !m.beginTrim(host) {
+			continue // last tick's trim on this host has not finished
+		}
+		go func(h string) {
+			defer m.endTrim(h)
+			m.trimHostPipeLogs(h)
+		}(host)
 	}
 }
 
-// trimOnePipeLog runs the truncation for a single host/session pair.
+// beginTrim claims the trim slot for a host; false means one is already running.
+//
+// 2026-10-23: with no guard a hung host (jupiter) collected a new trim
+// goroutine every minute; 320 of them queued on the SSH pool's per-host lock
+// and starved every API request until sigild was restarted.
+func (m *Manager) beginTrim(host string) bool {
+	m.trimMu.Lock()
+	defer m.trimMu.Unlock()
+	if m.trimInFlight == nil {
+		m.trimInFlight = make(map[string]bool)
+	}
+	if m.trimInFlight[host] {
+		return false
+	}
+	m.trimInFlight[host] = true
+	return true
+}
+
+func (m *Manager) endTrim(host string) {
+	m.trimMu.Lock()
+	delete(m.trimInFlight, host)
+	m.trimMu.Unlock()
+}
+
+// pipeLogTrimTimeout caps one host's trim run. Past it the SSH session is
+// closed so the in-flight slot frees up even if the remote command hangs.
+const pipeLogTrimTimeout = 2 * time.Minute
+
+// pipedHosts returns the distinct host names behind a set of host:session ids.
+func pipedHosts(ids []string) []string {
+	seen := make(map[string]bool)
+	var hosts []string
+	for _, id := range ids {
+		idx := strings.IndexByte(id, ':')
+		if idx <= 0 || seen[id[:idx]] {
+			continue
+		}
+		seen[id[:idx]] = true
+		hosts = append(hosts, id[:idx])
+	}
+	return hosts
+}
+
+// pipeLogTrimCmd is the remote command that truncates every oversized log in
+// the sigil log dir in place. `cat $tmp > $f` opens $f with O_TRUNC and writes
+// the kept tail; the pipe-pane writer's O_APPEND fd survives, so subsequent
+// appends land at the new EOF of the same inode. find does the size test (no
+// fork per file, and unlike `stat -c` it also works on macOS targets); the
+// loop body only runs for a file that is actually over the limit.
+//
 // Race window: writes that arrive between `tail -c` and the truncating
 // `cat tmp > $f` are lost (kilobytes at most). That's acceptable because the
 // alternative — letting the file grow unbounded — destabilises the host.
-func (m *Manager) trimOnePipeLog(hostName, sessionName string) {
-	logPath := pipeLogShellPath(sessionName)
+func pipeLogTrimCmd(limit int64) string {
+	return fmt.Sprintf(
+		`find "$HOME/.local/share/sigil/logs" -maxdepth 1 -type f -name '*.log' -size +%[1]dc 2>/dev/null | `+
+			`while IFS= read -r f; do `+
+			`tmp=$(mktemp "${f}.trim.XXXXXX") && `+
+			`tail -c %[1]d "$f" > "$tmp" && `+
+			`cat "$tmp" > "$f"; `+
+			`rm -f "$tmp"; `+
+			`done; true`,
+		limit)
+}
+
+// trimHostPipeLogs runs the truncation for every log on a single host.
+func (m *Manager) trimHostPipeLogs(hostName string) {
 	sess, err := m.pool.NewSession(hostName)
 	if err != nil {
 		return
 	}
 	defer sess.Close()
 
-	// Truncate-in-place. `cat $tmp > $f` opens $f with O_TRUNC and writes the
-	// kept tail. The pipe-pane writer's O_APPEND fd survives — subsequent
-	// appends land at the new EOF of the same inode.
-	cmd := fmt.Sprintf(
-		`f=%s; lim=%d; sz=$(stat -c %%s "$f" 2>/dev/null || echo 0); `+
-			`if [ "$sz" -gt "$lim" ]; then `+
-			`tmp=$(mktemp "${f}.trim.XXXXXX") && `+
-			`tail -c "$lim" "$f" > "$tmp" && `+
-			`cat "$tmp" > "$f"; `+
-			`rm -f "$tmp"; `+
-			`fi; true`,
-		logPath, pipeLogMaxBytes)
-	if err := sess.Run(cmd); err != nil {
-		m.log.Debug().Err(err).Str("host", hostName).Str("session", sessionName).Msg("pipe log trim failed")
+	// Closing the session unblocks Run, so a hung remote cannot pin the slot.
+	timer := time.AfterFunc(pipeLogTrimTimeout, func() { _ = sess.Close() })
+	defer timer.Stop()
+
+	if err := sess.Run(pipeLogTrimCmd(pipeLogMaxBytes)); err != nil {
+		m.log.Debug().Err(err).Str("host", hostName).Msg("pipe log trim failed")
 	}
 }
 

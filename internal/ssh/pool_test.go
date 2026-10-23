@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"golang.org/x/crypto/ssh"
@@ -129,8 +130,9 @@ func TestMarkDisconnectedIsSafeForAnUnknownHost(t *testing.T) {
 // a dead slot is dropped, and a merely-busy one is NOT.
 
 type fakeConn struct {
-	sessErr   error // what NewSession returns (nil => hands back a session)
-	aliveErr  error // what SendRequest returns
+	sessErr   error         // what NewSession returns (nil => hands back a session)
+	aliveErr  error         // what SendRequest returns
+	hang      chan struct{} // if set, SendRequest blocks until it is closed
 	closed    bool
 	sessCalls int
 }
@@ -144,6 +146,9 @@ func (f *fakeConn) NewSession() (*ssh.Session, error) {
 }
 
 func (f *fakeConn) SendRequest(string, bool, []byte) (bool, []byte, error) {
+	if f.hang != nil {
+		<-f.hang
+	}
 	return true, nil, f.aliveErr
 }
 
@@ -234,6 +239,22 @@ func TestConnAlive(t *testing.T) {
 	}
 	if connAlive(&fakeConn{aliveErr: errDead}) {
 		t.Error("a connection that cannot answer a keepalive is not alive")
+	}
+}
+
+func TestConnAliveTimesOutOnHungConnection(t *testing.T) {
+	old := connAliveTimeout
+	connAliveTimeout = 50 * time.Millisecond
+	defer func() { connAliveTimeout = old }()
+
+	hang := make(chan struct{})
+	defer close(hang)
+	start := time.Now()
+	if connAlive(&fakeConn{hang: hang}) {
+		t.Error("a connection that never answers a keepalive is not alive")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("connAlive blocked %v on a hung connection", d)
 	}
 }
 
