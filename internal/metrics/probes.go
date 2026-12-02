@@ -73,7 +73,9 @@ MT=$(sysctl -n hw.memsize); PS=$(sysctl -n hw.pagesize)
 USED=$(vm_stat | awk '/Pages active/{a=$3}/Pages wired down/{w=$4}/occupied by compressor/{c=$5}END{gsub(/\./,"",a);gsub(/\./,"",w);gsub(/\./,"",c);print a+w+c}')
 echo "MEM=$MT $((USED*PS))"
 echo "SWAP=$(sysctl -n vm.swapusage | awk '{gsub(/M/,"");printf "%.0f %.0f", $3*1048576, $6*1048576}')"
-echo "DISK=$(df -k / | awk 'NR==2{printf "%.0f %.0f", $2*1024, $3*1024}')"
+# "/" is the sealed system snapshot; its own used column is only the OS.
+# Container usage (total - avail) is what is really consumed — see foldMounts.
+echo "DISK=$(df -k / | awk 'NR==2{printf "%.0f %.0f", $2*1024, ($2-$4)*1024}')"
 echo "NET=$(netstat -ib | awk '$1=="en0"{printf "%.0f %.0f", $7, $10; exit}')"
 echo "PROCS:"
 ps -Aceo pcpu,pmem,comm -r | awk 'NR>1 && NR<=7{print $1, $2, $3}'

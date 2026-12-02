@@ -131,7 +131,7 @@ func TestComputeHealth(t *testing.T) {
 		{"mac mem warn", mac, sigil.MetricSample{Load1: 4, PSICPU: -1, PSIMem: -1, MemTotal: 34e9, MemUsed: 31e9}, sigil.HealthWarn},
 	}
 	for _, tc := range cases {
-		if got := computeHealth(tc.info, tc.s); got != tc.want {
+		if got := computeHealth(tc.info, tc.s, nil); got != tc.want {
 			t.Errorf("%s: health = %q, want %q", tc.name, got, tc.want)
 		}
 	}

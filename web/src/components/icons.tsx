@@ -52,6 +52,35 @@ export function ServerIcon({ size = 14, strokeWidth }: IconProps) {
   </>, strokeWidth ?? 1.6);
 }
 
+// A drive: local block storage in the host-stats storage list.
+export function DriveIcon({ size = 14, strokeWidth }: IconProps) {
+  return svg(size, <>
+    <path d="M3 13.5 5.6 5.4A2 2 0 0 1 7.5 4h9a2 2 0 0 1 1.9 1.4L21 13.5" />
+    <rect x="3" y="13.5" width="18" height="6.5" rx="1.6" />
+    <circle cx="16.8" cy="16.75" r="0.9" fill="currentColor" stroke="none" />
+    <path d="M6.5 16.75h5" />
+  </>, strokeWidth ?? 1.6);
+}
+
+// A network share: a drive hanging off a link.
+export function NetDriveIcon({ size = 14, strokeWidth }: IconProps) {
+  return svg(size, <>
+    <rect x="3" y="3.5" width="18" height="7" rx="1.6" />
+    <circle cx="16.8" cy="7" r="0.9" fill="currentColor" stroke="none" />
+    <path d="M12 10.5V16" />
+    <path d="M3 19h6.5M14.5 19H21" />
+    <circle cx="12" cy="19" r="2.4" />
+  </>, strokeWidth ?? 1.6);
+}
+
+export function ChevronIcon({ size = 10, strokeWidth, open = false }: IconProps & { open?: boolean }) {
+  return (
+    <span style={{ display: 'inline-flex', transition: 'transform 120ms ease', transform: open ? 'rotate(90deg)' : 'none' }}>
+      {svg(size, <path d="M9 6l6 6-6 6" />, strokeWidth ?? 2.2)}
+    </span>
+  );
+}
+
 export function FolderIcon({ size = 15, strokeWidth }: IconProps) {
   return svg(size, <>
     <path d="M4 20a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2z" />

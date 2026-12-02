@@ -50,17 +50,17 @@ func TestWatchdogDoesNotDelayNormalProbe(t *testing.T) {
 
 func TestInflightGuard(t *testing.T) {
 	c := New(nil, nil)
-	if !c.tryBegin("h") {
+	if !c.tryBegin(c.inflight, "h") {
 		t.Fatal("first probe should start")
 	}
-	if c.tryBegin("h") {
+	if c.tryBegin(c.inflight, "h") {
 		t.Fatal("second probe must be skipped while the first is running")
 	}
-	if !c.tryBegin("other") {
+	if !c.tryBegin(c.inflight, "other") {
 		t.Fatal("guard must be per host")
 	}
-	c.end("h")
-	if !c.tryBegin("h") {
+	c.end(c.inflight, "h")
+	if !c.tryBegin(c.inflight, "h") {
 		t.Fatal("probe should start again once the previous one ended")
 	}
 }

@@ -142,12 +142,15 @@ export function Gauge({
   );
 }
 
-// Horizontal usage bar (disk).
-export function UsageBar({ pct, color }: { pct: number; color: string }) {
+// Horizontal usage bar (disk). `extraPct` draws a second, faded segment after
+// the first — used for space held by sibling volumes of an APFS container.
+export function UsageBar({ pct, color, extraPct = 0, height = 8 }: { pct: number; color: string; extraPct?: number; height?: number }) {
   const w = Math.max(0, Math.min(100, pct));
+  const x = Math.max(0, Math.min(100 - w, extraPct));
   return (
-    <div style={{ height: 8, borderRadius: 4, background: 'var(--color-border)', overflow: 'hidden' }}>
-      <div style={{ width: `${w}%`, height: '100%', background: color, borderRadius: 4 }} />
+    <div style={{ height, borderRadius: height / 2, background: 'var(--color-border)', overflow: 'hidden', display: 'flex' }}>
+      <div style={{ width: `${w}%`, height: '100%', background: color }} />
+      {x > 0 && <div style={{ width: `${x}%`, height: '100%', background: color, opacity: 0.35 }} />}
     </div>
   );
 }

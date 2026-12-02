@@ -6,6 +6,7 @@ import type { CSSProperties } from 'react';
 import { useSessionStore } from '../stores/sessionStore';
 import { Sparkline, NetChart, Gauge, UsageBar, healthColor, fmtBytes } from './MetricCharts';
 import { OsIcon } from './OsIcon';
+import { HostStorage } from './HostStorage';
 
 function pctColor(pct: number): string {
   if (pct > 90) return 'var(--color-danger)';
@@ -72,7 +73,7 @@ export function HostStatsPopover({
   // more room (below vs above) and cap the card's height to that space so it
   // scrolls internally instead of running off the top/bottom of the screen.
   const M = 12;               // viewport margin
-  const CARD_W = 300;         // matches st.card width
+  const CARD_W = 320;         // matches st.card width
   const BADGE_H = 20;         // approx badge height (anchor.y is its bottom)
   const vw = window.innerWidth;
   const vh = window.innerHeight;
@@ -155,7 +156,15 @@ function StatsBody({ host, address, m, onClose }: { host: string; address?: stri
         <span style={st.infoK}>CPU</span><span style={st.infoV}>{info.cpu_model || '—'}</span>
         <span style={st.infoK}>Cores</span><span style={st.infoV}>{info.cores}</span>
         <span style={st.infoK}>Memory</span><span style={st.infoV}>{fmtBytes(info.mem_total)}</span>
-        <span style={st.infoK}>Disk</span><span style={st.infoV}>{fmtBytes(info.disk_total)}</span>
+        <span style={st.infoK}>Disk</span>
+        <span style={st.infoV}>
+          {fmtBytes(info.disk_total)}
+          {m.mounts && m.mounts.length > 1 && (
+            <span style={{ color: 'var(--color-muted)' }}>
+              {' '}· +{m.mounts.length - 1} {m.mounts.length === 2 ? 'mount' : 'mounts'}
+            </span>
+          )}
+        </span>
       </div>
 
       {/* Gauges */}
@@ -180,17 +189,23 @@ function StatsBody({ host, address, m, onClose }: { host: string; address?: stri
         <NetChart rx={rxRate} tx={txRate} />
       </div>
 
-      {/* Disk + swap bars */}
-      <div style={st.section}>
-        <div style={st.label}>DISK / · {fmtBytes(cur.disk_used)} / {fmtBytes(cur.disk_total)} ({diskPct.toFixed(0)}%)</div>
-        <UsageBar pct={diskPct} color={pctColor(diskPct)} />
-        {cur.swap_total > 0 && (
-          <>
-            <div style={{ ...st.label, marginTop: 8 }}>SWAP · {fmtBytes(cur.swap_used)} / {fmtBytes(cur.swap_total)} ({swapPct.toFixed(0)}%)</div>
-            <UsageBar pct={swapPct} color={pctColor(swapPct)} />
-          </>
-        )}
-      </div>
+      {/* Storage: every mount once the slower mount probe has reported;
+          until then (or on an older hub) the root-only bar. */}
+      {m.mounts && m.mounts.length > 0 ? (
+        <HostStorage mounts={m.mounts} />
+      ) : (
+        <div style={st.section}>
+          <div style={st.label}>DISK / · {fmtBytes(cur.disk_used)} / {fmtBytes(cur.disk_total)} ({diskPct.toFixed(0)}%)</div>
+          <UsageBar pct={diskPct} color={pctColor(diskPct)} />
+        </div>
+      )}
+
+      {cur.swap_total > 0 && (
+        <div style={st.section}>
+          <div style={st.label}>SWAP · {fmtBytes(cur.swap_used)} / {fmtBytes(cur.swap_total)} ({swapPct.toFixed(0)}%)</div>
+          <UsageBar pct={swapPct} color={pctColor(swapPct)} />
+        </div>
+      )}
 
       {/* Top processes */}
       <div style={st.section}>
@@ -217,7 +232,7 @@ const st: Record<string, CSSProperties> = {
     display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16,
   },
   card: {
-    width: 300, maxWidth: '94vw', maxHeight: '86vh', overflowY: 'auto',
+    width: 320, maxWidth: '94vw', maxHeight: '86vh', overflowY: 'auto',
     background: 'var(--color-panel)', border: '1px solid var(--color-border)',
     borderRadius: 10, boxShadow: '0 8px 30px rgba(0,0,0,0.4)',
     padding: 12, display: 'flex', flexDirection: 'column', gap: 10,

@@ -105,6 +105,33 @@ export interface MetricSample {
   net_tx: number;     // cumulative bytes
 }
 
+// One mounted filesystem. Probed about once a minute (df on a network share
+// can block, so it runs apart from the 5s resource sample).
+export interface MountInfo {
+  mountpoint: string;
+  source: string;          // /dev/nvme0n1p2, //nas/Media, server:/export, …
+  fstype: string;          // ext4, xfs, btrfs, zfs, apfs, cifs, nfs4, …
+  options: string;         // comma-separated mount options
+  role: 'system' | 'local' | 'network';
+  network: boolean;
+  read_only: boolean;
+  also?: string[];         // other mountpoints of the same fs (bind mounts)
+  also_more?: number;      // further bind mounts beyond `also`
+  label?: string;          // volume label
+  model?: string;          // backing disk model
+  transport?: string;      // nvme, sata, usb, virtio, "Apple Fabric", USB, …
+  rotational?: boolean;    // true HDD, false SSD, absent = unknown
+  external?: boolean;
+  encrypted?: boolean;
+  shared_container?: boolean; // APFS: total − avail − used is held by sibling volumes
+  total: number;           // bytes
+  used: number;
+  avail: number;
+  inodes_total?: number;   // absent where inodes are dynamic (btrfs/zfs/apfs) or remote
+  inodes_used?: number;
+  state: 'ok' | 'timeout' | 'skip';
+}
+
 export interface HostMetrics {
   host: string;
   health: HostHealth;
@@ -112,6 +139,8 @@ export interface HostMetrics {
   current: MetricSample;
   history: MetricSample[]; // oldest → newest
   procs: ProcInfo[];
+  mounts?: MountInfo[];    // absent on hubs older than the mounts probe
+  mounts_at?: number;      // unix seconds of the last mount probe; 0 = none yet
   stale: boolean;
   error?: string;
 }
