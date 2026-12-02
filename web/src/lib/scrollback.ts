@@ -2,14 +2,44 @@
 // into safe, themed, linkified HTML for the scrollback view. No React, no I/O:
 // this is the "logic layer" and is unit-tested (scrollback.test.ts).
 import AnsiToHtml from 'ansi-to-html';
+import { getTerminalTheme, type ConcreteThemeId } from './termThemes';
 
-const ansi = new AnsiToHtml({
-  fg: '#E2E8F0',
-  bg: '#0A0A0C',
-  newline: false,
-  escapeXML: true,
-  stream: false,
-});
+// The scrollback view renders history as HTML, NOT through xterm — so it needs
+// the palette applied here too. Without this the Unified tile (the default)
+// would show themed live output sitting under history still drawn in the old
+// hardcoded dark palette: unreadable the moment a light theme is picked.
+//
+// ansi-to-html takes a 0-255 `colors` map, which lines up exactly with the
+// 16 named slots + the 240 extended entries the theme already computes.
+const ANSI_KEYS = [
+  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow',
+  'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite',
+] as const;
+
+// One converter per theme, built on first use. renderLine runs once per visible
+// row in a virtualized list, so rebuilding per call would be a hot-path cost.
+const converters = new Map<ConcreteThemeId, AnsiToHtml>();
+
+function converterFor(themeId: ConcreteThemeId): AnsiToHtml {
+  const hit = converters.get(themeId);
+  if (hit) return hit;
+  const theme = getTerminalTheme(themeId);
+  const x = theme.xterm as Record<string, string>;
+  const colors: Record<number, string> = {};
+  ANSI_KEYS.forEach((k, i) => { colors[i] = x[k]; });
+  (theme.xterm.extendedAnsi ?? []).forEach((c, i) => { colors[i + 16] = c; });
+  const conv = new AnsiToHtml({
+    fg: theme.foreground,
+    bg: theme.background,
+    colors,
+    newline: false,
+    escapeXML: true,
+    stream: false,
+  });
+  converters.set(themeId, conv);
+  return conv;
+}
 
 // sanitizeSGRParams keeps only the SGR (colour/style) parameters ansi-to-html
 // understands, dropping the rest of a `\x1b[...m` sequence. Returns null when
@@ -75,10 +105,11 @@ export function linkifyHtml(html: string): string {
 }
 
 // renderLine is the full pipeline: SGR-only ANSI → HTML → linkified. Empty lines
-// become a non-breaking space so they occupy a row.
-export function renderLine(line: string): string {
+// become a non-breaking space so they occupy a row. `themeId` defaults to the
+// palette Sigil has always shipped, so existing callers are unaffected.
+export function renderLine(line: string, themeId: ConcreteThemeId = 'dark'): string {
   if (line.length === 0) return '&nbsp;';
-  return linkifyHtml(ansi.toHtml(line));
+  return linkifyHtml(converterFor(themeId).toHtml(line));
 }
 
 // plainText strips SGR sequences for the searchable/selectable text mirror.

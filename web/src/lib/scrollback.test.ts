@@ -65,3 +65,34 @@ describe('plainText', () => {
     expect(plainText(`${ESC}[1mbold${ESC}[0m done`)).toBe('bold done');
   });
 });
+
+// The scrollback view renders history as HTML, entirely outside xterm. Before
+// theming it carried its own hardcoded dark palette, so a light terminal would
+// have shown themed live output above history still drawn in the old colours —
+// unreadable, and the Unified tile is the DEFAULT view.
+describe('renderLine palette', () => {
+  const ESC = '\x1b';
+  // 38;5;231 is near-white: the exact kind of index that vanishes on a light
+  // ground, and one seen constantly in real captured output.
+  const line = `${ESC}[38;5;231mbright${ESC}[39m`;
+
+  it('defaults to the palette Sigil has always shipped', () => {
+    expect(renderLine(line)).toContain('#ffffff');
+  });
+
+  it('renders the same input differently under a light palette', () => {
+    const dark = renderLine(line, 'dark');
+    const light = renderLine(line, 'light');
+    expect(light).not.toBe(dark);
+    expect(light).not.toContain('#ffffff');
+  });
+
+  it('honours each shipped palette independently', () => {
+    expect(renderLine(line, 'nord')).not.toBe(renderLine(line, 'gruvbox-dark'));
+  });
+
+  it('still linkifies and escapes regardless of palette', () => {
+    const out = renderLine(`${ESC}[31mhttps://x.io/y${ESC}[39m`, 'solarized-light');
+    expect(out).toContain('<a href="https://x.io/y"');
+  });
+});

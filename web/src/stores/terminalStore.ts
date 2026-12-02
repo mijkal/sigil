@@ -1,6 +1,11 @@
 import { create } from 'zustand';
+import type { TerminalThemeId } from '../lib/termThemes';
 
 const KEY = 'sigil_font_size';
+// Global DEFAULT terminal palette. Deliberately per-browser (like the site
+// theme, and unlike the per-session override, which is shared server-side):
+// a phone in daylight may want light while the desktop stays dark.
+const THEME_KEY = 'sigil_term_theme';
 const UNIFIED_KEY = 'sigil_unified_terminal';
 const BINARY_KEY = 'sigil_binary_ws';
 const OVERSCAN_KEY = 'sigil_overscan';
@@ -24,6 +29,10 @@ interface TerminalStore {
   // (the list only grows at the bottom, which they aren't looking at) so a fast
   // scroll glides over stable content instead of the list churning underfoot.
   pauseScrollRefresh: boolean;
+  // Default palette for every pane; a session may override it (see
+  // sessionColorStore.termThemes). 'auto' follows the site light/dark theme.
+  themeId: TerminalThemeId;
+  setThemeId: (id: TerminalThemeId) => void;
   increase: () => void;
   decrease: () => void;
   reset: () => void;
@@ -61,6 +70,11 @@ export const useTerminalStore = create<TerminalStore>((set) => ({
     parseInt(localStorage.getItem(OVERSCAN_KEY) ?? String(OVERSCAN_DEFAULT)) || OVERSCAN_DEFAULT)),
   // Default ON — smoother, and the frozen tail catches up the moment you re-stick.
   pauseScrollRefresh: localStorage.getItem(PAUSE_SCROLL_KEY) !== '0',
+  themeId: (localStorage.getItem(THEME_KEY) as TerminalThemeId | null) ?? 'auto',
+  setThemeId: (id: TerminalThemeId) => {
+    localStorage.setItem(THEME_KEY, id);
+    set({ themeId: id });
+  },
 
   increase: () => set(s => {
     const n = Math.min(s.fontSize + 1, MAX);

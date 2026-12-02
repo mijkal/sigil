@@ -8,6 +8,7 @@ import { SearchAddon } from '@xterm/addon-search';
 import type { ILink } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useConnectionStore } from '../stores/connectionStore';
+import { useResolvedTerminalTheme } from '../hooks/useTerminalTheme';
 import { useLayoutStore } from '../stores/layoutStore';
 import { useTerminalStore } from '../stores/terminalStore';
 import { useInputStore } from '../stores/inputStore';
@@ -24,30 +25,6 @@ interface TerminalTileProps {
   onClose: () => void;
 }
 
-const TERM_THEME = {
-  background: '#0A0A0C',
-  foreground: '#E2E8F0',
-  cursor: '#6366F1',
-  cursorAccent: '#0A0A0C',
-  selectionBackground: 'rgba(99, 102, 241, 0.3)',
-  black: '#1E2330',
-  red: '#EF4444',
-  green: '#22C55E',
-  yellow: '#F59E0B',
-  blue: '#6366F1',
-  magenta: '#A855F7',
-  cyan: '#06B6D4',
-  white: '#E2E8F0',
-  brightBlack: '#64748B',
-  brightRed: '#F87171',
-  brightGreen: '#4ADE80',
-  brightYellow: '#FCD34D',
-  brightBlue: '#818CF8',
-  brightMagenta: '#C084FC',
-  brightCyan: '#22D3EE',
-  brightWhite: '#F1F5F9',
-};
-
 
 export function TerminalTile({
   paneId,
@@ -60,6 +37,14 @@ export function TerminalTile({
 }: TerminalTileProps) {
   const termRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
+
+  // Resolved palette for THIS session (override → global → site theme).
+  // Held in a ref as well so the construction effect below can read the current
+  // value without listing it as a dependency — depending on it there would tear
+  // down and rebuild the terminal on every theme change, losing the buffer.
+  const termTheme = useResolvedTerminalTheme(hostName, sessionName);
+  const termThemeRef = useRef(termTheme);
+  termThemeRef.current = termTheme;
   const fitAddonRef = useRef<FitAddon | null>(null);
   const channelIdRef = useRef<string | null>(null);
   // Replay cursor: seq of the last channel.output/replay byte consumed for
@@ -130,7 +115,8 @@ export function TerminalTile({
     if (!termRef.current || !client) return;
 
     const terminal = new Terminal({
-      theme: TERM_THEME,
+      theme: termThemeRef.current.xterm,
+      minimumContrastRatio: termThemeRef.current.minimumContrastRatio,
       fontFamily: "'JetBrains Mono', 'Cascadia Code', monospace",
       fontSize,
       lineHeight: 1.3,
@@ -518,6 +504,15 @@ export function TerminalTile({
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, hostName, sessionName]);
+
+  // Repaint in place when the palette changes (site theme flip, a new global
+  // default, or a per-session override). No remount, so scrollback survives.
+  useEffect(() => {
+    const t = terminalRef.current;
+    if (!t) return;
+    t.options.theme = termTheme.xterm;
+    t.options.minimumContrastRatio = termTheme.minimumContrastRatio;
+  }, [termTheme]);
 
   const exitScrollModeCallback = useCallback(() => {
     exitScrollModeFnRef.current?.();

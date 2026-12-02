@@ -8,6 +8,7 @@ import { useConnectionStore } from '../../stores/connectionStore';
 import { ICON_LIBRARY, LineIconGlyph } from '../../lib/iconLibrary';
 import { downscaleToSquare } from '../../lib/imageProcessing';
 import { ColorSpectrum } from '../ColorPickerMenu';
+import { TerminalThemeSelect } from '../TerminalThemeSelect';
 import { Button } from '../../ui/Button';
 import type { Session } from '../../types';
 
@@ -31,10 +32,14 @@ export function SessionEditModal({ session, onClose, onRename }: {
   const setIcon = useSessionColorStore(s => s.setIcon);
   const setAdjustStore = useSessionColorStore(s => s.setAdjust);
   const migrateMarks = useSessionColorStore(s => s.migrateMarks);
+  const termThemes = useSessionColorStore(s => s.termThemes);
+  const setTermTheme = useSessionColorStore(s => s.setTermTheme);
   const client = useConnectionStore(s => s.client);
 
   const [name, setName] = useState(session.name);
   const [color, setColor] = useState<string | null>(sessions[`${host}::${session.name}`] ?? null);
+  // '' = inherit the global default (see terminalStore.themeId).
+  const [termThemeId, setTermThemeId] = useState<string>(termThemes[scope] ?? '');
   const [busy, setBusy] = useState(false);
   const [bust, setBust] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -82,6 +87,7 @@ export function SessionEditModal({ session, onClose, onRename }: {
       setSessionColor(host, session.name, null);
     }
     setSessionColor(host, finalName, color);
+    setTermTheme(scopeKeyFor(host, finalName), termThemeId || null);
     onClose();
   };
 
@@ -176,6 +182,17 @@ export function SessionEditModal({ session, onClose, onRename }: {
           </div>
           {/* Spectrum + hex/rgba */}
           <ColorSpectrum value={color ?? previewInk} onChange={setColor} />
+        </div>
+
+        {/* Terminal palette — overrides the global default for THIS session
+            only, and is shared server-side so it follows the session to every
+            device. */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+          {label('Terminal theme')}
+          <TerminalThemeSelect
+            value={termThemeId}
+            onChange={setTermThemeId}
+            inheritLabel="Use default" />
         </div>
 
         {/* Actions */}

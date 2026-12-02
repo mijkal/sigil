@@ -8,6 +8,7 @@ import { LinkIcon, ServerIcon } from './icons';
 import { OsIcon, classifyOs } from './OsIcon';
 import { ActivityDot } from './ActivityDot';
 import { ColorPickerMenu } from './ColorPickerMenu';
+import { useResolvedTerminalTheme } from '../hooks/useTerminalTheme';
 import { SummonOverlay } from './SummonOverlay';
 import { useSessionColorStore, resolveSessionColor } from '../stores/sessionColorStore';
 import { TerminalTile } from './TerminalTile';
@@ -398,6 +399,12 @@ export function PaneView({ paneId }: PaneViewProps) {
     setFocusedPane(paneId);
   }, [paneId, setFocusedPane]);
 
+  // Resolved BEFORE the early return: hooks must run unconditionally. The pane
+  // background follows the active tab's palette rather than a global CSS var,
+  // because a per-session override means two panes side by side can differ.
+  const themeTab = pane?.tabs[pane.activeTab] as TabConfig | undefined;
+  const paneTermTheme = useResolvedTerminalTheme(themeTab?.hostName, themeTab?.sessionName);
+
   if (!pane) return null;
 
   const activeTab = pane.tabs[pane.activeTab] as TabConfig | undefined;
@@ -487,7 +494,7 @@ export function PaneView({ paneId }: PaneViewProps) {
       {/* Terminal area — all mounted, only active visible. Paints the terminal
           base colour so the optional sigil backdrop (below) can sit between it and
           the transparent scrollback text. */}
-      <div style={{ flex: 1, position: 'relative', overflow: 'hidden', background: 'var(--term-bg)' }}>
+      <div style={{ flex: 1, position: 'relative', overflow: 'hidden', background: paneTermTheme.background }}>
         {activeTab && paneSigilBackdrop(pane) && (
           <PaneSigilBackdrop
             sessionName={activeTab.sessionName}

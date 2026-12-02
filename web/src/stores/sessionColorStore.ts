@@ -56,12 +56,17 @@ interface SessionColorStore {
   images: Record<string, 1>;             // scopeKey → has custom image
   icons: Record<string, string>;         // scopeKey → line-icon id
   adjust: Record<string, ImageAdjust>;   // scopeKey → image adjustments
+  // scopeKey → terminal palette id. Shared server-side (unlike the GLOBAL
+  // default, which is per-browser in terminalStore) so a session carries its
+  // palette to every device you open it on.
+  termThemes: Record<string, string>;
   picker: ColorPickerTarget | null;
   setHostColor: (host: string, color: string | null) => void;
   setSessionColor: (host: string, session: string, color: string | null) => void;
   markImage: (scope: string) => void;
   unmarkImage: (scope: string) => void;
   setIcon: (scope: string, iconId: string | null) => void;
+  setTermTheme: (scope: string, themeId: string | null) => void;
   setAdjust: (scope: string, adj: ImageAdjust) => void;
   migrateMarks: (from: string, to: string, withImage?: boolean) => void;
   hydrate: (
@@ -89,6 +94,7 @@ export const useSessionColorStore = create<SessionColorStore>((set) => ({
   images: cachedCustom.images ?? {},
   icons: cachedCustom.icons ?? {},
   adjust: cachedCustom.adjust ?? {},
+  termThemes: cachedCustom.termThemes ?? {},
   picker: null,
   openPicker: (p) => set({ picker: p }),
   closePicker: () => set({ picker: null }),
@@ -96,16 +102,18 @@ export const useSessionColorStore = create<SessionColorStore>((set) => ({
   hydrate: (hosts, sessions, all, images) => {
     const icons: Record<string, string> = {};
     const adjust: Record<string, ImageAdjust> = {};
+    const termThemes: Record<string, string> = {};
     for (const [k, v] of Object.entries(all || {})) {
       if (!v) continue;
       if (k.startsWith('icon:')) icons[k.slice(5)] = v;
       else if (k.startsWith('adj:')) { try { adjust[k.slice(4)] = JSON.parse(v); } catch { /* skip */ } }
+      else if (k.startsWith('term:')) termThemes[k.slice(5)] = v;
     }
     const img: Record<string, 1> = {};
     for (const s of images || []) img[s] = 1;
     save(HOSTS_KEY, hosts); save(SESSIONS_KEY, sessions);
-    save(CUSTOM_KEY, { images: img, icons, adjust });
-    set({ hosts, sessions, images: img, icons, adjust });
+    save(CUSTOM_KEY, { images: img, icons, adjust, termThemes });
+    set({ hosts, sessions, images: img, icons, adjust, termThemes });
   },
 
   setHostColor: (host, color) => {
@@ -117,14 +125,24 @@ export const useSessionColorStore = create<SessionColorStore>((set) => ({
     pushColor('session', host, session, color);
   },
 
-  markImage: (scope) => set(s => { const images = { ...s.images, [scope]: 1 as const }; save(CUSTOM_KEY, { images, icons: s.icons, adjust: s.adjust }); return { images }; }),
-  unmarkImage: (scope) => set(s => { const images = { ...s.images }; delete images[scope]; save(CUSTOM_KEY, { images, icons: s.icons, adjust: s.adjust }); return { images }; }),
+  markImage: (scope) => set(s => { const images = { ...s.images, [scope]: 1 as const }; save(CUSTOM_KEY, { images, icons: s.icons, adjust: s.adjust, termThemes: s.termThemes }); return { images }; }),
+  unmarkImage: (scope) => set(s => { const images = { ...s.images }; delete images[scope]; save(CUSTOM_KEY, { images, icons: s.icons, adjust: s.adjust, termThemes: s.termThemes }); return { images }; }),
   setIcon: (scope, iconId) => {
-    set(s => { const icons = { ...s.icons }; if (iconId) icons[scope] = iconId; else delete icons[scope]; save(CUSTOM_KEY, { images: s.images, icons, adjust: s.adjust }); return { icons }; });
+    set(s => { const icons = { ...s.icons }; if (iconId) icons[scope] = iconId; else delete icons[scope]; save(CUSTOM_KEY, { images: s.images, icons, adjust: s.adjust, termThemes: s.termThemes }); return { icons }; });
     pushPref(`icon:${scope}`, iconId || '');
   },
+  // '' clears the override so the session falls back to the global default.
+  setTermTheme: (scope, themeId) => {
+    set(s => {
+      const termThemes = { ...s.termThemes };
+      if (themeId) termThemes[scope] = themeId; else delete termThemes[scope];
+      save(CUSTOM_KEY, { images: s.images, icons: s.icons, adjust: s.adjust, termThemes });
+      return { termThemes };
+    });
+    pushPref(`term:${scope}`, themeId || '');
+  },
   setAdjust: (scope, adj) => {
-    set(s => { const adjust = { ...s.adjust, [scope]: adj }; save(CUSTOM_KEY, { images: s.images, icons: s.icons, adjust }); return { adjust }; });
+    set(s => { const adjust = { ...s.adjust, [scope]: adj }; save(CUSTOM_KEY, { images: s.images, icons: s.icons, adjust, termThemes: s.termThemes }); return { adjust }; });
     pushPref(`adj:${scope}`, JSON.stringify(adj));
   },
 
@@ -136,18 +154,21 @@ export const useSessionColorStore = create<SessionColorStore>((set) => ({
   // isn't there).
   migrateMarks: (from, to, withImage = true) => {
     if (from === to) return;
-    let icon: string | undefined, adj: ImageAdjust | undefined;
+    let icon: string | undefined, adj: ImageAdjust | undefined, term: string | undefined;
     set(s => {
       const images = withImage ? rekeyScope(s.images, from, to) : s.images;
       const icons = rekeyScope(s.icons, from, to);
       const adjust = rekeyScope(s.adjust, from, to);
-      if (images === s.images && icons === s.icons && adjust === s.adjust) return {};
-      icon = icons[to]; adj = adjust[to];
-      save(CUSTOM_KEY, { images, icons, adjust });
-      return { images, icons, adjust };
+      const termThemes = rekeyScope(s.termThemes, from, to);
+      if (images === s.images && icons === s.icons && adjust === s.adjust
+        && termThemes === s.termThemes) return {};
+      icon = icons[to]; adj = adjust[to]; term = termThemes[to];
+      save(CUSTOM_KEY, { images, icons, adjust, termThemes });
+      return { images, icons, adjust, termThemes };
     });
     if (icon !== undefined) { pushPref(`icon:${to}`, icon); pushPref(`icon:${from}`, ''); }
     if (adj !== undefined) { pushPref(`adj:${to}`, JSON.stringify(adj)); pushPref(`adj:${from}`, ''); }
+    if (term !== undefined) { pushPref(`term:${to}`, term); pushPref(`term:${from}`, ''); }
   },
 }));
 

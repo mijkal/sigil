@@ -33,6 +33,8 @@ import { useUnwrapCopy } from '../hooks/useUnwrapCopy';
 import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
 import { useConnectionStore } from '../stores/connectionStore';
+import { useResolvedTerminalTheme } from '../hooks/useTerminalTheme';
+import { withAlpha } from '../lib/termThemes';
 import { useLayoutStore, paneMinimapMode, paneScrollRail } from '../stores/layoutStore';
 import { useTerminalStore } from '../stores/terminalStore';
 import { useInputStore } from '../stores/inputStore';
@@ -47,22 +49,6 @@ interface Props {
   visible: boolean;
   onClose: () => void;
 }
-
-const TERM_THEME = {
-  // Transparent so the pane's base colour (and an optional sigil backdrop) show
-  // through the live pane's default-background cells. The pane area paints the
-  // real terminal colour (#0A0A0C) underneath, so with the backdrop OFF this looks
-  // identical to a solid background. Cells the remote app paints with an explicit
-  // colour stay opaque (as they should).
-  background: 'rgba(10, 10, 12, 0)', foreground: '#E2E8F0',
-  cursor: '#6366F1', cursorAccent: '#0A0A0C',
-  selectionBackground: 'rgba(99, 102, 241, 0.3)',
-  black: '#1E2330', red: '#EF4444', green: '#22C55E', yellow: '#F59E0B',
-  blue: '#6366F1', magenta: '#A855F7', cyan: '#06B6D4', white: '#E2E8F0',
-  brightBlack: '#64748B', brightRed: '#F87171', brightGreen: '#4ADE80',
-  brightYellow: '#FCD34D', brightBlue: '#818CF8', brightMagenta: '#C084FC',
-  brightCyan: '#22D3EE', brightWhite: '#F1F5F9',
-};
 
 // Scrollback text pipeline moved to the tested logic layer (src/lib/scrollback).
 
@@ -157,6 +143,22 @@ export function UnifiedTerminalTile({
 
   // Outer scroll container, history list, live xterm mount
   const containerRef = useRef<HTMLDivElement>(null);
+  // Resolved palette for THIS session (override → global → site theme).
+  const termTheme = useResolvedTerminalTheme(hostName, sessionName);
+  // The live pane's default-background cells stay TRANSPARENT so the pane's
+  // base colour and the optional sigil backdrop show through; PaneView paints
+  // the real background underneath. Cells the remote app colours explicitly
+  // stay opaque, as they should.
+  const liveTheme = useMemo(
+    () => ({ ...termTheme.xterm, background: withAlpha(termTheme.background, 0) }),
+    [termTheme]);
+  // Ref so the construction effect can read it without taking a dependency —
+  // depending on it would rebuild the terminal on every theme change.
+  const liveThemeRef = useRef(liveTheme);
+  liveThemeRef.current = liveTheme;
+  const minContrastRef = useRef(termTheme.minimumContrastRatio);
+  minContrastRef.current = termTheme.minimumContrastRatio;
+
   const termRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
@@ -299,7 +301,7 @@ export function UnifiedTerminalTile({
       const now = Date.now();
       const next: HistoryLine[] = lines.map((line, i) => {
         if (line === prevRaw[i] && prevHist[i]) return prevHist[i];
-        const html = renderLine(line);
+        const html = renderLine(line, termTheme.id);
         return {
           id: i,
           html,
@@ -317,7 +319,7 @@ export function UnifiedTerminalTile({
     } finally {
       refreshing.current = false;
     }
-  }, [client, sessionId]);
+  }, [client, sessionId, termTheme.id]);
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
@@ -373,7 +375,7 @@ export function UnifiedTerminalTile({
       archiveIdRef.current -= keep;
       const older: HistoryLine[] = [];
       for (let i = 0; i < keep; i++) {
-        const html = renderLine(plines[i]);
+        const html = renderLine(plines[i], termTheme.id);
         older.push({ id: baseId - i, html, text: ptext[i], color: firstColor(html) });
       }
       // Deterministic heights → anchor the viewport exactly: prepending shifts
@@ -385,7 +387,7 @@ export function UnifiedTerminalTile({
       if (reachedStart) { archiveDoneRef.current = true; setAtStart(true); }
     } catch { /* best-effort — leave the view as-is */ }
     finally { loadingOlderRef.current = false; setLoadingOlder(false); }
-  }, [client, sessionId, history, cols, lineHeight]);
+  }, [client, sessionId, history, cols, lineHeight, termTheme.id]);
 
   // ── Virtualizer for history ───────────────────────────────────────────────
   const virtualizer = useVirtualizer({
@@ -473,7 +475,8 @@ export function UnifiedTerminalTile({
     if (!termRef.current || !client) return;
 
     const terminal = new Terminal({
-      theme: TERM_THEME,
+      theme: liveThemeRef.current,
+      minimumContrastRatio: minContrastRef.current,
       fontFamily: "'JetBrains Mono', 'Cascadia Code', monospace",
       fontSize,
       lineHeight: 1.3,
@@ -700,6 +703,14 @@ export function UnifiedTerminalTile({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, hostName, sessionName]);
+
+  // Repaint in place when the palette changes — no remount, buffer survives.
+  useEffect(() => {
+    const t = terminalRef.current;
+    if (!t) return;
+    t.options.theme = liveTheme;
+    t.options.minimumContrastRatio = termTheme.minimumContrastRatio;
+  }, [liveTheme, termTheme]);
 
   // Update font on store change
   useEffect(() => {

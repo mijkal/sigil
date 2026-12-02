@@ -1,12 +1,29 @@
 import { useSigilAnimStore } from '../../stores/sigilAnimStore';
+import { useTerminalStore } from '../../stores/terminalStore';
+import { TerminalThemeSelect } from '../TerminalThemeSelect';
+import type { TerminalThemeId } from '../../lib/termThemes';
 
 // Appearance settings — for now, the session-sigil animation preferences. The two
 // switches are independent; turning both off is the "no sigil animation" state.
 export function AppearanceSection() {
   const { summon, ambient, toggleSummon, toggleAmbient } = useSigilAnimStore();
+  const { themeId, setThemeId } = useTerminalStore();
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+      {/* Terminal palette — the default for every pane. Stored per browser, like
+          the site theme, so a phone in daylight can differ from the desktop. */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <Label text="Terminal theme"
+          hint="Colours inside the terminal. Auto follows the site's light/dark setting. Any single session can override this from its Edit dialog." />
+        <TerminalThemeSelect
+          id="terminal-theme"
+          value={themeId}
+          onChange={id => setThemeId(id as TerminalThemeId)} />
+      </div>
+
+      <div style={{ height: 1, background: 'var(--color-border)' }} />
+
       <div style={{ fontSize: 11, color: 'var(--color-muted)', lineHeight: 1.4 }}>
         How the session sigil animates. Both off = no sigil animation.
       </div>

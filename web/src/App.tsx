@@ -23,6 +23,7 @@ import { useWorkspaceStore, setWorkspaceApiCreds, autoWorkspaceId } from './stor
 import { useTerminalStore } from './stores/terminalStore';
 import { useInputStore } from './stores/inputStore';
 import { useTheme } from './hooks/useTheme';
+import { useTerminalThemeCssVars } from './hooks/useTerminalTheme';
 import { useMobileLayout } from './hooks/useMobileLayout';
 import { useKeyboardInset } from './hooks/useKeyboardInset';
 import type { Host, Session, HostMetrics } from './types';
@@ -44,6 +45,7 @@ function fmtEventData(data?: Record<string, unknown>): string | undefined {
 export function App() {
   // Initialize theme from persisted preference on mount
   useTheme();
+  useTerminalThemeCssVars();
 
   // Keep the layout above the mobile soft keyboard (sets --app-height on <html>).
   useKeyboardInset();
